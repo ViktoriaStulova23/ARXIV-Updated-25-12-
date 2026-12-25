@@ -1,0 +1,1209 @@
+import { timingSafeEqual } from 'node:crypto';
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants, deflateRawSync, inflateRawSync } from 'node:zlib';
+import { decodeRle, rleEncodedSize, writeRle } from './rle.js';
+import { decodeLz, encodeLzChunks } from './lz.js';
+import { CM_MAX_SIZE, decodeCm, encodeCm } from './cm.js';
+import { encodeFiltered, decodeFiltered } from './filter.js';
+import { encodeHeader, parseArchive, safeFilename, sha256 } from './format.js';
+import { ArchiveError, checkOriginalSize, type Codec, type Method } from './types.js';
+
+/**
+ * Brotli quality is chosen by input size so that the whole operation stays well inside
+ * the 120 s limit: q11 ~2 s/MB, q10 ~1 s/MB, q9 ~0.1 s/MB (measured on Node 22).
+ */
+/** Верхняя граница размера файла, для которого AUTO пробует CM (время ~3 с на МиБ). */
+export const CM_AUTO_MAX_SIZE = 4 * 1024 * 1024;
+
+export function brotliQuality(size: number): number {
+  if (size <= 8 * 1024 * 1024) return 11;
+  if (size <= 32 * 1024 * 1024) return 10;
+  return 9;
+}
+
+function brotliEncode(bytes: Buffer, maxOutputLength?: number, quality = brotliQuality(bytes.length)): Buffer {
+  return brotliCompressSync(bytes, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
+      [zlibConstants.BROTLI_PARAM_LGWIN]: 24,
+      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
+    },
+    ...(maxOutputLength === undefined ? {} : { maxOutputLength }),
+  });
+}
+
+/** Independent of HTTP. AUTO compares actual payloads; headers have equal length. */
+export function compress(bytes: Buffer, filename: string, method: Method = 'auto') {
+  checkOriginalSize(bytes.length);
+  if (!['auto', 'rle', 'deflate', 'lz', 'brotli', 'cm'].includes(method)) {
+    throw new ArchiveError('INVALID_METHOD', 'Метод должен быть auto, lz, rle, deflate, brotli или cm.');
+  }
+  if (method === 'cm' && bytes.length > CM_MAX_SIZE) {
+    throw new ArchiveError('CM_TOO_LARGE', 'Метод cm доступен для файлов до 16 MiB.');
+  }
+  let payloadSize = bytes.length;
+  let chunks: Buffer[] = [bytes];
+  let codec: Codec = 'STORE';
+  if (method === 'rle' || method === 'auto') {
+    const size = rleEncodedSize(bytes);
+    if (method === 'rle' || size < payloadSize) {
+      payloadSize = size;
+      chunks = [];
+      codec = 'RLE';
+    }
+  }
+  if (method === 'lz' || method === 'auto') {
+    const candidate = encodeLzChunks(bytes, method === 'auto' ? payloadSize : Infinity);
+    if (candidate && (method === 'lz' || candidate.length < payloadSize)) {
+      payloadSize = candidate.length;
+      chunks = candidate.chunks;
+      codec = 'LZ';
+    }
+  }
+  if (method === 'deflate' || method === 'auto') {
+    if (method === 'deflate' || payloadSize > 0) {
+      try {
+        const candidate = deflateRawSync(bytes, { level: 6, windowBits: 15, memLevel: 8,
+          ...(method === 'auto' ? { maxOutputLength: payloadSize } : {}) });
+        if (method === 'deflate' || candidate.length < payloadSize) {
+          payloadSize = candidate.length;
+          chunks = [candidate];
+          codec = 'DEFLATE';
+        }
+      } catch (error) {
+        if (method !== 'auto' || (error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+      }
+    }
+  }
+  if (method === 'brotli' || method === 'auto') {
+    // In AUTO skip Brotli when nothing so far shrank the data: it is already compressed.
+    const worthTrying = method === 'brotli' || (payloadSize > 0 && payloadSize < bytes.length * 0.98);
+    if (worthTrying) {
+      try {
+        const candidate = brotliEncode(bytes, method === 'auto' ? payloadSize : undefined);
+        if (method === 'brotli' || candidate.length < payloadSize) {
+          payloadSize = candidate.length;
+          chunks = [candidate];
+          codec = 'BROTLI';
+        }
+      } catch (error) {
+        if (method !== 'auto' || (error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+      }
+    }
+  }
+  // Preserve all original candidates, then try inexpensive alternative qualities.
+  // Brotli quality is not strictly monotonic in compressed size.
+  if (method === 'auto' && bytes.length <= 8 * 1024 * 1024 && payloadSize > 4) {
+    for (const quality of (bytes.length <= 1024 * 1024 && payloadSize < bytes.length * 0.98 ? [4, 7] : [4])) {
+      try {
+        const candidate = brotliEncode(bytes, payloadSize, quality);
+        if (candidate.length < payloadSize) {
+          payloadSize = candidate.length;
+          chunks = [candidate];
+          codec = 'BROTLI';
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+      }
+    }
+    const candidate = encodeFiltered(bytes, payloadSize);
+    if (candidate && candidate.length < payloadSize) {
+      payloadSize = candidate.length;
+      chunks = [candidate];
+      codec = 'BROTLI_FILTER';
+    }
+  }
+  if (method === 'cm' || (method === 'auto' && bytes.length <= CM_AUTO_MAX_SIZE)) {
+    // CM медленный (~0.3 МБ/с), поэтому в AUTO он пробуется только на небольших сжимаемых файлах.
+    const worthTrying = method === 'cm' || (payloadSize > 0 && payloadSize < bytes.length * 0.9);
+    if (worthTrying) {
+      const candidate = encodeCm(bytes, method === 'auto' ? payloadSize : Infinity);
+      if (candidate && (method === 'cm' || candidate.length < payloadSize)) {
+        payloadSize = candidate.length;
+        chunks = [candidate];
+        codec = 'CM';
+      }
+    }
+  }
+  const name = safeFilename(filename);
+  const header = encodeHeader(bytes, name, codec);
+  const archive = Buffer.allocUnsafeSlow(header.length + payloadSize);
+  archive.set(header);
+  if (codec === 'RLE') writeRle(bytes, archive.subarray(header.length));
+  else {
+    let offset = header.length;
+    for (const chunk of chunks) { archive.set(chunk, offset); offset += chunk.length; }
+  }
+  return { bytes: archive, filename: name, codec, originalSize: bytes.length };
+}
+
+export function decompress(archiveBytes: Buffer) {
+  const { codec, originalSize, filename, hash, payload } = parseArchive(archiveBytes);
+  let bytes: Buffer;
+  if (codec === 'STORE') {
+    bytes = payload;
+  } else if (codec === 'RLE') {
+    bytes = decodeRle(payload, originalSize);
+  } else if (codec === 'LZ') {
+    bytes = decodeLz(payload, originalSize);
+  } else if (codec === 'CM') {
+    if (originalSize > CM_MAX_SIZE) throw new ArchiveError('CM_TOO_LARGE', 'Размер для метода CM превышает 16 MiB.');
+    try {
+      bytes = decodeCm(payload, originalSize);
+    } catch {
+      throw new ArchiveError('INVALID_CM', 'Повреждённые данные CM.');
+    }
+  } else if (codec === 'BROTLI_FILTER') {
+    bytes = decodeFiltered(payload, originalSize);
+  } else if (codec === 'BROTLI') {
+    try {
+      const result = brotliDecompressSync(payload, { maxOutputLength: Math.max(1, originalSize), info: true }) as unknown as {
+        buffer: Buffer; engine: { bytesWritten: number };
+      };
+      if (result.engine.bytesWritten !== payload.length) throw new Error('Trailing payload');
+      bytes = result.buffer;
+    } catch {
+      throw new ArchiveError('INVALID_BROTLI', 'Повреждённый Brotli или превышен размер из заголовка.');
+    }
+  } else {
+    try {
+      // @types/node 22 omits the info:true return overload; Node returns this object.
+      const result = inflateRawSync(payload, { maxOutputLength: Math.max(1, originalSize), info: true }) as unknown as {
+        buffer: Buffer; engine: { bytesWritten: number };
+      };
+      // Node accepts trailing input by default. SARC requires exactly one payload.
+      if (result.engine.bytesWritten !== payload.length) throw new Error('Trailing payload');
+      bytes = result.buffer;
+    } catch {
+      throw new ArchiveError('INVALID_DEFLATE', 'Повреждённый DEFLATE или превышен размер из заголовка.');
+    }
+  }
+  if (bytes.length !== originalSize) throw new ArchiveError('SIZE_MISMATCH', 'Восстановленный размер не совпадает с заголовком.');
+  if (!timingSafeEqual(sha256(bytes), hash)) throw new ArchiveError('CHECKSUM_MISMATCH', 'Проверка SHA-256 не пройдена: архив повреждён.');
+  return { bytes, filename, codec, originalSize, verified: true as const };
+}
+/**
+ * CM: собственный компрессор со смешиванием контекстов (context mixing, в духе lpaq).
+ * Побитовое предсказание: несколько моделей (порядки 1-4, 6, слово, разреженный контекст, match-модель)
+ * выдают вероятности, нейросеть-смеситель объединяет их, арифметический кодер записывает результат.
+ * Только целочисленная арифметика: кодер и декодер получают одинаковые предсказания.
+ */
+const SQ = [1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785,
+  3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094];
+function squash(d: number): number {
+  if (d > 2047) return 4095;
+  if (d < -2047) return 0;
+  const w = d & 127;
+  const i = (d >> 7) + 16;
+  return (SQ[i]! * (128 - w) + SQ[i + 1]! * w + 64) >> 7;
+}
+const SQUASH = new Int16Array(4096);
+for (let i = 0; i < 4096; i++) SQUASH[i] = squash(i - 2048);
+const STRETCH = new Int16Array(4096);
+{
+  let pi = 0;
+  for (let x = -2047; x <= 2047; x++) {
+    const v = squash(x);
+    for (let i = pi; i <= v; i++) STRETCH[i] = x;
+    pi = v + 1;
+  }
+  for (let i = pi; i < 4096; i++) STRETCH[i] = 2047;
+}
+const RATE = new Int32Array(1024);
+for (let i = 0; i < 1024; i++) RATE[i] = Math.floor(65536 / (i + 1.5));
+
+const NCTX = 7; // хешируемые контексты
+const NIN = NCTX + 3; // + order0 + match + bias
+const MBITS = 22;
+export const CM_MAX_SIZE = 16 * 1024 * 1024;
+
+function tableBits(size: number): number {
+  return Math.min(22, Math.max(16, Math.ceil(Math.log2(size + 1)) + 3));
+}
+
+class Model {
+  // таблицы вероятностей (16 бит) и счётчиков для каждого контекста
+  readonly tbits: number;
+  readonly tsize: number;
+  readonly p: Uint16Array;
+  readonly n: Uint8Array;
+  readonly p0 = new Uint16Array(256).fill(32768);
+  readonly n0 = new Uint8Array(256);
+  readonly hashes = new Int32Array(NCTX);
+  readonly idx = new Int32Array(NCTX);
+  readonly st = new Int32Array(NIN);
+  readonly limits = new Int32Array([255, 255, 255, 127, 127, 127, 255]);
+  // смеситель
+  readonly SETS = 256 * 4;
+  readonly w = new Int32Array(this.SETS * NIN).fill(1 << 14);
+  wbase = 0;
+  pr = 2048;
+  // match-модель
+  readonly buf: Uint8Array;
+  readonly mt = new Int32Array(1 << MBITS).fill(-1);
+  matchPtr = -1;
+  matchLen = 0;
+  predictedBit = 0;
+  readonly mp = new Uint16Array(64 * 2).fill(32768);
+  readonly mn = new Uint8Array(64 * 2);
+  mIdx = 0;
+  // APM
+  readonly apm = new Uint16Array(65536 * 33);
+  apmIdx = 0;
+  apmW = 0;
+  // состояние
+  c0 = 1;
+  c4 = 0;
+  c8 = 0;
+  word = 0;
+  pos = 0;
+  bitPos = 0;
+  pmix = 2048;
+
+  constructor(buf: Uint8Array, size: number) {
+    this.buf = buf;
+    this.tbits = tableBits(size);
+    this.tsize = 1 << this.tbits;
+    this.p = new Uint16Array(NCTX * this.tsize).fill(32768);
+    this.n = new Uint8Array(NCTX * this.tsize);
+    for (let i = 0; i < 65536; i++) for (let j = 0; j < 33; j++) this.apm[i * 33 + j] = squash((j - 16) * 128) * 16;
+    this.byteUpdate();
+    this.predict();
+  }
+
+  private byteUpdate() {
+    const c4 = this.c4, c8 = this.c8;
+    const h = this.hashes;
+    h[0] = Math.imul((c4 & 0xff) + 1, 0x2F0B4A27);
+    h[1] = Math.imul((c4 & 0xffff) + 0x10000, 0x6F4F2A35) ^ 0x1234567;
+    h[2] = Math.imul((c4 & 0xffffff) + 0x3000000, 0x5BD1E995) ^ 0x2345678;
+    h[3] = Math.imul(c4 ^ 0x4000000, 0x27D4EB2F) ^ 0x3456789;
+    h[4] = Math.imul(c4, 0x165667B1) ^ Math.imul((c8 & 0xffff) + 0x7000000, 0x9E3779B1) ^ 0x456789A;
+    h[5] = Math.imul(this.word + 0x5000000, 0x85EBCA6B) ^ Math.imul(c4 & 0xff, 0xC2B2AE35) ^ 0x56789AB;
+    h[6] = Math.imul((c4 & 0xffff00) + 0x6000000, 0x7FEB352D) ^ 0x6789ABC; // разреженный: байты 2-3
+    // match
+    const buf = this.buf, pos = this.pos;
+    if (this.matchLen > 0 && this.matchPtr >= 0 && buf[this.matchPtr] === (c4 & 0xff)) {
+      this.matchLen++;
+      this.matchPtr++;
+    } else {
+      this.matchLen = 0;
+    }
+    if (pos >= 6) {
+      const key = (Math.imul(c4, 0x9E3779B1) ^ Math.imul(c8 & 0xffff, 0x85EBCA6B)) >>> (32 - MBITS);
+      if (this.matchLen === 0) {
+        const cand = this.mt[key]!;
+        if (cand >= 0) {
+          let len = 0;
+          while (len < 32 && cand - len - 1 >= 0 && buf[cand - len - 1] === buf[pos - len - 1]) len++;
+          if (len >= 6) { this.matchLen = len; this.matchPtr = cand; }
+        }
+      }
+      this.mt[key] = pos;
+    }
+  }
+
+  predict() {
+    const c0 = this.c0;
+    const st = this.st;
+    const mul = Math.imul(c0, 0x9E3779B1);
+    for (let i = 0; i < NCTX; i++) {
+      const j = i * this.tsize + (((this.hashes[i]! ^ mul) >>> 0) >>> (32 - this.tbits));
+      this.idx[i] = j;
+      st[i] = STRETCH[this.p[j]! >> 4]!;
+    }
+    st[NCTX] = STRETCH[this.p0[c0]! >> 4]!;
+    // match
+    let mctx = 0;
+    if (this.matchLen > 0) {
+      const pb = this.buf[this.matchPtr]!;
+      const expectedHigh = (pb | 256) >> (8 - this.bitPos);
+      if (expectedHigh === c0) {
+        this.predictedBit = (pb >> (7 - this.bitPos)) & 1;
+        const lb = this.matchLen > 31 ? 31 : this.matchLen;
+        this.mIdx = lb * 2 + this.predictedBit;
+        const s = STRETCH[this.mp[this.mIdx]! >> 4]!;
+        st[NCTX + 1] = s;
+        mctx = this.matchLen < 16 ? 1 : this.matchLen < 32 ? 2 : 3;
+      } else { st[NCTX + 1] = 0; this.mIdx = -1; this.matchLen = 0; }
+    } else { st[NCTX + 1] = 0; this.mIdx = -1; }
+    st[NCTX + 2] = 256;
+    // смеситель
+    this.wbase = (mctx * 256 + c0) * NIN;
+    let dot = 0;
+    for (let i = 0; i < NIN; i++) dot += this.w[this.wbase + i]! * st[i]!;
+    let pm = dot >> 16;
+    if (pm > 2047) pm = 2047; else if (pm < -2047) pm = -2047;
+    this.pmix = SQUASH[pm + 2048]!;
+    // APM по контексту порядка 1
+    const s = pm + 2048; // 1..4095
+    const lo = s >> 7, wt = s & 127;
+    this.apmIdx = (((this.c4 & 0xff) << 8) | c0) * 33 + lo;
+    this.apmW = wt;
+    const pa = ((this.apm[this.apmIdx]! * (128 - wt) + this.apm[this.apmIdx + 1]! * wt) >> 11);
+    let p = (this.pmix + 3 * pa + 2) >> 2;
+    if (p < 1) p = 1; else if (p > 4095) p = 4095;
+    this.pr = p;
+  }
+
+  update(y: number) {
+    // счётчики
+    for (let i = 0; i < NCTX; i++) {
+      const j = this.idx[i]!;
+      const n = this.n[j]!;
+      const p = this.p[j]!;
+      this.p[j] = p + ((((y << 16) - y - p) * RATE[n]!) >> 16);
+      if (n < this.limits[i]!) this.n[j] = n + 1;
+    }
+    {
+      const n = this.n0[this.c0]!, p = this.p0[this.c0]!;
+      this.p0[this.c0] = p + ((((y << 16) - y - p) * RATE[n]!) >> 16);
+      if (n < 255) this.n0[this.c0] = n + 1;
+    }
+    if (this.mIdx >= 0) {
+      const n = this.mn[this.mIdx]!, p = this.mp[this.mIdx]!;
+      // mp хранит вероятность того, что бит = 1 при данном предсказании
+      this.mp[this.mIdx] = p + ((((y << 16) - y - p) * RATE[n]!) >> 16);
+      if (n < 255) this.mn[this.mIdx] = n + 1;
+    }
+    // смеситель
+    const err = ((y << 12) - this.pmix) * 6;
+    for (let i = 0; i < NIN; i++) this.w[this.wbase + i] = this.w[this.wbase + i]! + ((this.st[i]! * err + 0x2000) >> 14);
+    // APM
+    const t = (y << 16) + (y << 5) - y - y;
+    const a = this.apmIdx;
+    if (this.apmW < 64) this.apm[a] = this.apm[a]! + ((t - this.apm[a]!) >> 6);
+    else this.apm[a + 1] = this.apm[a + 1]! + ((t - this.apm[a + 1]!) >> 6);
+    // состояние
+    this.c0 = (this.c0 << 1) | y;
+    this.bitPos++;
+    if (this.bitPos === 8) {
+      const c = this.c0 & 0xff;
+      this.buf[this.pos] = c;
+      this.pos++;
+      this.c8 = (this.c8 << 8) | (this.c4 >>> 24);
+      this.c4 = ((this.c4 << 8) | c) | 0;
+      const isLetter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128;
+      this.word = isLetter ? (Math.imul(this.word, 0x2F0B4A27) + c + 1) | 0 : 0;
+      this.c0 = 1;
+      this.bitPos = 0;
+      this.byteUpdate();
+    }
+    this.predict();
+  }
+}
+
+export function encodeCm(input: Uint8Array, bestSize = Infinity): Buffer | null {
+  const n = input.length;
+  if (bestSize <= 4) return null;
+  const out = Buffer.allocUnsafe(Math.min(n + (n >> 2) + 1024, bestSize));
+  const model = new Model(new Uint8Array(n + 8), n);
+  let o = 0;
+  let x1 = 0, x2 = 0xffffffff;
+  for (let i = 0; i < n; i++) {
+    const c = input[i]!;
+    for (let b = 7; b >= 0; b--) {
+      const y = (c >> b) & 1;
+      const xmid = x1 + Math.floor((x2 - x1) / 4096) * model.pr;
+      if (y) x2 = xmid; else x1 = xmid + 1;
+      model.update(y);
+      while (((x1 ^ x2) & 0xff000000) === 0) {
+        if (o >= out.length || o + 5 >= bestSize) return null;
+        out[o++] = x2 >>> 24;
+        x1 = (x1 << 8) >>> 0;
+        x2 = ((x2 << 8) | 255) >>> 0;
+      }
+    }
+  }
+  if (o + 4 > out.length || o + 4 >= bestSize) return null;
+  out[o++] = x1 >>> 24; out[o++] = (x1 >>> 16) & 255; out[o++] = (x1 >>> 8) & 255; out[o++] = x1 & 255;
+  return out.subarray(0, o);
+}
+
+export function decodeCm(payload: Uint8Array, originalSize: number): Buffer {
+  const out = Buffer.allocUnsafe(originalSize);
+  const model = new Model(new Uint8Array(originalSize + 8), originalSize);
+  let ip = 0;
+  let x1 = 0, x2 = 0xffffffff, x = 0;
+  if (payload.length < 4) throw new Error('CM payload truncated');
+  for (let i = 0; i < 4; i++) x = ((x << 8) | payload[ip++]!) >>> 0;
+  for (let i = 0; i < originalSize; i++) {
+    let c = 0;
+    for (let b = 0; b < 8; b++) {
+      const xmid = x1 + Math.floor((x2 - x1) / 4096) * model.pr;
+      const y = x <= xmid ? 1 : 0;
+      if (y) x2 = xmid; else x1 = xmid + 1;
+      model.update(y);
+      c = (c << 1) | y;
+      while (((x1 ^ x2) & 0xff000000) === 0) {
+        x1 = (x1 << 8) >>> 0;
+        x2 = ((x2 << 8) | 255) >>> 0;
+        if (ip >= payload.length) throw new Error('CM payload truncated');
+        x = ((x << 8) | payload[ip++]!) >>> 0;
+      }
+    }
+    out[i] = c;
+  }
+  if (ip !== payload.length) throw new Error('CM payload length mismatch');
+  return out;
+}
+import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+import { ArchiveError } from './types.js';
+import { columnarEncode, columnarDecode } from './records.js';
+
+export const FILTER_MAX_SIZE = 8 * 1024 * 1024;
+
+/** Reversible little-endian word delta, then byte-plane shuffle.
+ * Width 1 is ordinary byte delta. Remaining partial word bytes are copied verbatim.
+ * Width is stored as the first byte of the payload.
+ */
+export const FILTER_WIDTHS = [1, 2, 4] as const;
+type Width = typeof FILTER_WIDTHS[number];
+
+export function filterBytes(input: Buffer, width: Width): Buffer {
+  const count = Math.floor(input.length / width);
+  const output = Buffer.allocUnsafe(input.length);
+  let previous = 0;
+  for (let i = 0; i < count; i++) {
+    const value = width === 1 ? input[i]! : width === 2 ? input.readUInt16LE(i * 2) : input.readUInt32LE(i * 4);
+    const delta = (value - previous) >>> 0;
+    previous = value;
+    for (let j = 0; j < width; j++) output[j * count + i] = (delta >>> (j * 8)) & 255;
+  }
+  input.copy(output, count * width, count * width);
+  return output;
+}
+
+export function unfilterBytes(input: Buffer, width: Width): Buffer {
+  const count = Math.floor(input.length / width);
+  const output = Buffer.allocUnsafe(input.length);
+  let previous = 0;
+  for (let i = 0; i < count; i++) {
+    let delta = 0;
+    for (let j = 0; j < width; j++) delta |= input[j * count + i]! << (j * 8);
+    const value = (previous + delta) >>> 0;
+    previous = value;
+    if (width === 1) output[i] = value & 255;
+    else if (width === 2) output.writeUInt16LE(value & 65535, i * 2);
+    else output.writeUInt32LE(value, i * 4);
+  }
+  input.copy(output, count * width, count * width);
+  return output;
+}
+
+function pack(input: Buffer, quality: number, maxOutputLength?: number): Buffer {
+  return brotliCompressSync(input, {
+    params: {
+      [constants.BROTLI_PARAM_QUALITY]: quality,
+      [constants.BROTLI_PARAM_LGWIN]: 24,
+      [constants.BROTLI_PARAM_SIZE_HINT]: input.length,
+    },
+    ...(maxOutputLength === undefined ? {} : { maxOutputLength }),
+  });
+}
+
+/** Try only promising filters, selected by actual compression of a bounded sample. */
+export function encodeFiltered(input: Buffer, bestSize: number): Buffer | undefined {
+  if (input.length < 128 || input.length > FILTER_MAX_SIZE || bestSize <= 8) return;
+  const sampleSize = 8192;
+  const middle = Math.floor(input.length / 8) * 4;
+  const sample = input.length <= sampleSize * 2 ? input :
+    Buffer.concat([input.subarray(0, sampleSize), input.subarray(middle, middle + sampleSize)]);
+  const normalSize = pack(sample, 4).length;
+  let mode: number | undefined;
+  let size = normalSize * 0.85;
+  for (const w of FILTER_WIDTHS) {
+    const compressed = pack(filterBytes(sample, w), 4).length;
+    if (compressed < size) {
+      size = compressed;
+      mode = w;
+    }
+  }
+  // Plain byte-plane shuffling can help UTF-16 and interleaved binary fields.
+  for (const w of [2, 4] as const) {
+    const compressed = pack(shuffle(sample, w), 4).length;
+    if (compressed < size) {
+      size = compressed;
+      mode = w + 8;
+    }
+  }
+  let best: Buffer | undefined;
+  function tryCandidate(filtered: Buffer, id: number, qualities: number[]) {
+    for (const q of qualities) {
+      if (bestSize <= 2) break;
+      try {
+        const candidate = pack(filtered, q, bestSize - 1);
+        if (candidate.length + 1 < bestSize) {
+          bestSize = candidate.length + 1;
+          best = Buffer.concat([Buffer.from([id]), candidate]);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
+      }
+    }
+  }
+  if (mode !== undefined) tryCandidate(mode > 8 ? shuffle(input, mode - 8) : filterBytes(input, mode as Width), mode, [4, 8]);
+  // Legacy .doc/.xls/.ppt (OLE compound files) often contain UTF-16LE streams.
+  // Try byte-plane shuffling at high quality even when the small sample is inconclusive.
+  const ole = input.length >= 8 && input.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'));
+  if (ole && input.length <= 1024 * 1024) tryCandidate(shuffle(input, 2), 10, [11]);
+  // Columns can substantially improve simple CSV/TSV and arrays of uniform JSON objects.
+  // Limit layout analysis to plausible text with many separators and a bounded file size.
+  const textPrefix = input.subarray(0, Math.min(4096, input.length));
+  if (!textPrefix.includes(0) && (textPrefix.includes(10) || textPrefix[0] === 91)) {
+    const columnar = columnarEncode(input);
+    if (columnar) tryCandidate(columnar, 5, [6, 9]);
+  }
+  return best;
+}
+
+function shuffle(input: Buffer, width: number, inverse = false): Buffer {
+  const count = Math.floor(input.length / width);
+  const out = Buffer.allocUnsafe(input.length);
+  for (let i = 0; i < count; i++) {
+    for (let j = 0; j < width; j++) {
+      const a = i * width + j, b = j * count + i;
+      if (inverse) out[a] = input[b]!;
+      else out[b] = input[a]!;
+    }
+  }
+  input.copy(out, count * width, count * width);
+  return out;
+}
+
+export function decodeFiltered(payload: Buffer, originalSize: number): Buffer {
+  try {
+    const mode = payload[0]!;
+    if (originalSize > FILTER_MAX_SIZE || ![1, 2, 4, 5, 10, 12].includes(mode) || payload.length < 2) throw new Error('Invalid filter');
+    const compressed = payload.subarray(1);
+    const result = brotliDecompressSync(compressed, { maxOutputLength: Math.max(1, mode === 5 ? originalSize * 2 + 5 : originalSize), info: true }) as unknown as {
+      buffer: Buffer; engine: { bytesWritten: number };
+    };
+    if (result.engine.bytesWritten !== compressed.length) throw new Error('Trailing payload');
+    if (mode === 5) return columnarDecode(result.buffer, originalSize);
+    if (result.buffer.length !== originalSize) throw new Error('Invalid size');
+    return mode > 8 ? shuffle(result.buffer, mode - 8, true) : unfilterBytes(result.buffer, mode as Width);
+  } catch {
+    throw new ArchiveError('INVALID_BROTLI_FILTER', 'Повреждённые данные Brotli с предобработкой.');
+  }
+}
+import { createHash } from 'node:crypto';
+import { ArchiveError, checkOriginalSize, CODECS, MAX_ARCHIVE_SIZE, type Codec } from './types.js';
+
+export const HEADER_SIZE = 44;
+export const VERSION = 2;
+
+export function safeFilename(name: string, maxBytes = 255): string {
+  let result = Buffer.from(name).toString('utf8').normalize('NFC').split(/[\\/]/).at(-1) ?? '';
+  result = result.replace(/[\p{Cc}\p{Cf}<>:"|?*]/gu, '').trim().replace(/[. ]+$/g, '');
+  if (!result || /^\.+$/.test(result)) result = 'file.bin';
+  if (/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(result)) result = `_${result}`;
+  let truncated = '';
+  let bytes = 0;
+  for (const char of result) {
+    const length = Buffer.byteLength(char);
+    if (bytes + length > maxBytes) break;
+    truncated += char;
+    bytes += length;
+  }
+  return truncated.replace(/[. ]+$/g, '') || 'file.bin';
+}
+
+export function sha256(bytes: Uint8Array): Buffer {
+  return createHash('sha256').update(bytes).digest();
+}
+
+export function encodeHeader(original: Uint8Array, filename: string, codec: Codec): Buffer {
+  checkOriginalSize(original.length);
+  const name = Buffer.from(safeFilename(filename));
+  const header = Buffer.alloc(HEADER_SIZE + name.length);
+  header.write('SARC', 0, 'ascii');
+  header[4] = VERSION;
+  header[5] = CODECS.indexOf(codec);
+  header.writeUInt32LE(original.length, 6);
+  header.writeUInt16LE(name.length, 10);
+  header.set(sha256(original), 12);
+  header.set(name, HEADER_SIZE);
+  return header;
+}
+
+export function parseArchive(bytes: Buffer): {
+  codec: Codec; originalSize: number; filename: string; hash: Buffer; payload: Buffer;
+} {
+  if (bytes.length > MAX_ARCHIVE_SIZE) throw new ArchiveError('ARCHIVE_TOO_LARGE', 'Архив превышает лимит 102 MiB.', 413);
+  if (bytes.length < 4) throw new ArchiveError('TRUNCATED_HEADER', 'Заголовок архива усечён.');
+  if (bytes.toString('ascii', 0, 4) !== 'SARC' || !bytes.subarray(0, 4).equals(Buffer.from('SARC'))) {
+    throw new ArchiveError('INVALID_MAGIC', 'Неизвестный формат. Требуется архив SARC.', 415);
+  }
+  if (bytes.length < HEADER_SIZE) throw new ArchiveError('TRUNCATED_HEADER', 'Заголовок архива усечён.');
+  if (bytes[4] !== VERSION && bytes[4] !== 1) throw new ArchiveError('UNSUPPORTED_VERSION', 'Версия архива не поддерживается.', 415);
+  const codec = CODECS[bytes[5]!];
+  if (!codec || (bytes[4] === 1 && (codec === 'LZ' || codec === 'BROTLI_FILTER'))) throw new ArchiveError('UNSUPPORTED_CODEC', 'Алгоритм архива не поддерживается.', 415);
+  const originalSize = bytes.readUInt32LE(6);
+  checkOriginalSize(originalSize);
+  const nameSize = bytes.readUInt16LE(10);
+  if (nameSize > 255 || HEADER_SIZE + nameSize > bytes.length) {
+    throw new ArchiveError('INVALID_FILENAME', 'Некорректная длина имени в заголовке.');
+  }
+  let filename: string;
+  try {
+    filename = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(HEADER_SIZE, HEADER_SIZE + nameSize));
+  } catch {
+    throw new ArchiveError('INVALID_UTF8', 'Имя файла содержит некорректный UTF-8.');
+  }
+  return {
+    codec, originalSize, filename: safeFilename(filename), hash: bytes.subarray(12, 44),
+    payload: bytes.subarray(HEADER_SIZE + nameSize),
+  };
+}
+import { ArchiveError } from './types.js';
+
+const MAX_BITS = 15;
+const invalid = () => new ArchiveError('INVALID_LZ', 'Повреждённый поток LZ/Huffman.');
+
+export function huffmanLengths(frequencies: Uint32Array): Uint8Array {
+  const size = frequencies.length;
+  const weights = Array.from(frequencies);
+  const left: number[] = [];
+  const right: number[] = [];
+  const heap: number[] = [];
+  function push(node: number) {
+    let i = heap.length;
+    heap.push(node);
+    while (i > 0) {
+      const parent = (i - 1) >>> 1;
+      if (weights[heap[parent]!]! <= weights[node]!) break;
+      heap[i] = heap[parent]!;
+      i = parent;
+    }
+    heap[i] = node;
+  }
+  function pop(): number {
+    const root = heap[0]!;
+    const last = heap.pop()!;
+    if (heap.length) {
+      let i = 0;
+      while (i * 2 + 1 < heap.length) {
+        let child = i * 2 + 1;
+        if (child + 1 < heap.length && weights[heap[child + 1]!]! < weights[heap[child]!]!) child++;
+        if (weights[last]! <= weights[heap[child]!]!) break;
+        heap[i] = heap[child]!;
+        i = child;
+      }
+      heap[i] = last;
+    }
+    return root;
+  }
+  for (let i = 0; i < size; i++) if (frequencies[i]) push(i);
+  const lengths = new Uint8Array(size);
+  const active = [...heap];
+  if (!heap.length) return lengths;
+  while (heap.length > 1) {
+    const a = pop();
+    const b = pop();
+    const parent = weights.length;
+    weights.push(weights[a]! + weights[b]!);
+    left[parent] = a;
+    right[parent] = b;
+    push(parent);
+  }
+  const stack: [number, number][] = [[heap[0]!, 0]];
+  let maximum = 0;
+  while (stack.length) {
+    const [node, depth] = stack.pop()!;
+    if (node < size) {
+      lengths[node] = Math.max(1, depth);
+      maximum = Math.max(maximum, lengths[node]!);
+    } else {
+      stack.push([left[node]!, depth + 1], [right[node]!, depth + 1]);
+    }
+  }
+  // Rare highly skewed trees use bounded uniform codes instead of unsafe depths.
+  if (maximum > MAX_BITS) for (const symbol of active) lengths[symbol] = Math.max(1, Math.ceil(Math.log2(active.length)));
+  return lengths;
+}
+
+export function canonicalCodes(lengths: Uint8Array) {
+  const counts = new Uint16Array(MAX_BITS + 1);
+  let maximum = 0;
+  for (const length of lengths) {
+    if (length > MAX_BITS) throw invalid();
+    if (length) { counts[length] = counts[length]! + 1; maximum = Math.max(maximum, length); }
+  }
+  let available = 1;
+  for (let i = 1; i <= MAX_BITS; i++) {
+    available = available * 2 - counts[i]!;
+    if (available < 0) throw invalid();
+  }
+  const next = new Uint16Array(MAX_BITS + 1);
+  let code = 0;
+  for (let i = 1; i <= MAX_BITS; i++) { code = (code + counts[i - 1]!) * 2; next[i] = code; }
+  const codes = new Uint16Array(lengths.length);
+  for (let i = 0; i < lengths.length; i++) {
+    const length = lengths[i]!;
+    if (length) { codes[i] = next[length]!; next[length] = next[length]! + 1; }
+  }
+  return { codes, maximum };
+}
+
+export class BitWriter {
+  private accumulator = 0;
+  private bits = 0;
+  overflow = false;
+  constructor(private readonly bytes: Buffer, public position = 0) {}
+  write(value: number, count: number) {
+    if (this.overflow) return;
+    this.accumulator = (this.accumulator << count) | value;
+    this.bits += count;
+    while (this.bits >= 8) {
+      this.bits -= 8;
+      if (this.position >= this.bytes.length) { this.overflow = true; return; }
+      this.bytes[this.position++] = (this.accumulator >>> this.bits) & 255;
+    }
+    this.accumulator &= (1 << this.bits) - 1;
+  }
+  finish() {
+    if (this.bits) this.write(0, 8 - this.bits);
+    return this.position;
+  }
+}
+
+export class BitReader {
+  private accumulator = 0;
+  private bits = 0;
+  private position = 0;
+  constructor(private readonly bytes: Buffer) {}
+  private fill(count: number) {
+    while (this.bits < count && this.position < this.bytes.length) {
+      this.accumulator = (this.accumulator << 8) | this.bytes[this.position++]!;
+      this.bits += 8;
+    }
+  }
+  private consume(count: number) {
+    this.bits -= count;
+    this.accumulator &= (1 << this.bits) - 1;
+  }
+  read(count: number): number {
+    this.fill(count);
+    if (this.bits < count) throw invalid();
+    const value = (this.accumulator >>> (this.bits - count)) & ((1 << count) - 1);
+    this.consume(count);
+    return value;
+  }
+  symbol(table: Uint16Array, maximum: number): number {
+    if (!maximum) throw invalid();
+    this.fill(maximum);
+    const index = this.bits >= maximum ? this.accumulator >>> (this.bits - maximum) : this.accumulator << (maximum - this.bits);
+    const entry = table[index & (table.length - 1)]!;
+    const length = entry & 15;
+    if (!length || length > this.bits) throw invalid();
+    this.consume(length);
+    return entry >>> 4;
+  }
+  finish() {
+    if (this.position !== this.bytes.length || this.bits >= 8 || this.accumulator !== 0) throw invalid();
+  }
+}
+
+export function decodeTable(lengths: Uint8Array) {
+  const { codes, maximum } = canonicalCodes(lengths);
+  const table = new Uint16Array(1 << maximum);
+  for (let symbol = 0; symbol < lengths.length; symbol++) {
+    const length = lengths[symbol]!;
+    if (!length) continue;
+    const start = codes[symbol]! << (maximum - length);
+    table.fill((symbol << 4) | length, start, start + (1 << (maximum - length)));
+  }
+  return { table, maximum };
+}
+import { BitReader, BitWriter, canonicalCodes, decodeTable, huffmanLengths } from './huffman.js';
+import { decodeRle, encodeRle } from './rle.js';
+import { ArchiveError, checkOriginalSize } from './types.js';
+
+export const LZ_BLOCK_SIZE = 1024 * 1024;
+const WINDOW = 1 << 20;
+const HASH_SIZE = 1 << 18;
+const MAX_LENGTH = 65537;
+const SYMBOLS = 272;
+const DISTANCES = 20;
+const invalid = () => new ArchiveError('INVALID_LZ', 'Повреждённые блоки LZ/Huffman.');
+
+/** Own LZ77 + canonical Huffman. Block output keeps raw slices by reference. */
+export function encodeLzChunks(input: Buffer, maximumSize = Infinity): { chunks: Buffer[]; length: number } | undefined {
+  checkOriginalSize(input.length);
+  if (!input.length) return { chunks: [], length: 0 };
+  const heads = new Int32Array(HASH_SIZE).fill(-1);
+  const previous = new Int32Array(WINDOW).fill(-1);
+  const tokens = new Uint32Array(Math.min(input.length, LZ_BLOCK_SIZE));
+  const workspace = Buffer.allocUnsafe(Math.min(input.length, LZ_BLOCK_SIZE));
+  const chunks: Buffer[] = [];
+  let total = 0;
+  function hash(position: number) { return ((input[position]! * 251 + input[position + 1]!) * 251 + input[position + 2]!) & (HASH_SIZE - 1); }
+  function insert(position: number) {
+    if (position + 2 >= input.length) return;
+    const key = hash(position);
+    previous[position & (WINDOW - 1)] = heads[key]!;
+    heads[key] = position;
+  }
+  let matchLength = 0;
+  let matchDistance = 0;
+  function find(position: number, end: number) {
+    matchLength = 0; matchDistance = 0;
+    if (position + 2 >= end) return;
+    let candidate = heads[hash(position)]!;
+    const oldest = Math.max(0, position - WINDOW + 1);
+    const limit = Math.min(MAX_LENGTH, end - position);
+    for (let attempt = 0; candidate >= oldest && attempt < 48; attempt++) {
+      if (input[candidate] === input[position] && input[candidate + 1] === input[position + 1] &&
+          input[candidate + 2] === input[position + 2] && input[candidate + matchLength] === input[position + matchLength]) {
+        let length = 3;
+        while (length < limit && input[candidate + length] === input[position + length]) length++;
+        if (length > matchLength) {
+          matchLength = length; matchDistance = position - candidate;
+          if (length === limit || length >= 256) break;
+        }
+      }
+      const next = previous[candidate & (WINDOW - 1)]!;
+      if (next >= candidate) break;
+      candidate = next;
+    }
+  }
+  for (let start = 0; start < input.length; start += LZ_BLOCK_SIZE) {
+    const end = Math.min(start + LZ_BLOCK_SIZE, input.length);
+    const frequencies = new Uint32Array(SYMBOLS);
+    const distances = new Uint32Array(DISTANCES);
+    let count = 0;
+    let extraBits = 0;
+    for (let position = start; position < end;) {
+      find(position, end);
+      let length = matchLength;
+      const distance = matchDistance;
+      insert(position);
+      if (length >= 3 && length < 64 && position + 3 < end) {
+        find(position + 1, end);
+        if (matchLength > length + 1) length = 0;
+      }
+      if (length >= 3) {
+        const lengthClass = 31 - Math.clz32(length - 2);
+        const distanceClass = 31 - Math.clz32(distance);
+        const symbol = 256 + lengthClass;
+        tokens[count++] = symbol;
+        tokens[count++] = length - 2 - (1 << lengthClass);
+        tokens[count++] = distance;
+        frequencies[symbol] = frequencies[symbol]! + 1;
+        distances[distanceClass] = distances[distanceClass]! + 1;
+        extraBits += lengthClass + distanceClass;
+        for (let i = 1; i < length; i++) insert(position + i);
+        position += length;
+      } else {
+        const value = input[position++]!;
+        tokens[count++] = value;
+        frequencies[value] = frequencies[value]! + 1;
+      }
+    }
+    const lengths = huffmanLengths(frequencies);
+    const distanceLengths = huffmanLengths(distances);
+    const tree = encodeRle(Buffer.concat([lengths, distanceLengths]));
+    const prefixSize = tree.length + 2;
+    let encodedSize = end - start;
+    let compressed = false;
+    let bitCount = extraBits;
+    for (let i = 0; i < SYMBOLS; i++) bitCount += frequencies[i]! * lengths[i]!;
+    for (let i = 0; i < DISTANCES; i++) bitCount += distances[i]! * distanceLengths[i]!;
+    // Exact bit cost avoids encoding an entire incompressible block twice.
+    if (prefixSize + Math.ceil(bitCount / 8) < encodedSize) {
+      workspace.writeUInt16LE(tree.length, 0);
+      workspace.set(tree, 2);
+      const symbols = canonicalCodes(lengths).codes;
+      const distanceCodes = canonicalCodes(distanceLengths).codes;
+      const writer = new BitWriter(workspace.subarray(0, encodedSize), prefixSize);
+      for (let i = 0; i < count && !writer.overflow;) {
+        const symbol = tokens[i++]!;
+        writer.write(symbols[symbol]!, lengths[symbol]!);
+        if (symbol >= 256) {
+          writer.write(tokens[i++]!, symbol - 256);
+          const distance = tokens[i++]!;
+          const distanceClass = 31 - Math.clz32(distance);
+          writer.write(distanceCodes[distanceClass]!, distanceLengths[distanceClass]!);
+          writer.write(distance - (1 << distanceClass), distanceClass);
+        }
+      }
+      if (!writer.overflow) {
+        const size = writer.finish();
+        if (!writer.overflow && size < encodedSize) { encodedSize = size; compressed = true; }
+      }
+    }
+    const header = Buffer.allocUnsafe(9);
+    header.writeUInt32LE(end - start, 0);
+    header.writeUInt32LE(encodedSize, 4);
+    header[8] = compressed ? 1 : 0;
+    total += 9 + encodedSize;
+    if (total >= maximumSize) return undefined;
+    chunks.push(header, compressed ? Buffer.from(workspace.subarray(0, encodedSize)) : input.subarray(start, end));
+  }
+  return { chunks, length: total };
+}
+
+export function encodeLz(input: Buffer): Buffer {
+  const result = encodeLzChunks(input)!;
+  return Buffer.concat(result.chunks, result.length);
+}
+
+export function decodeLz(input: Buffer, expectedSize: number): Buffer {
+  checkOriginalSize(expectedSize);
+  // Validate block framing before allocating the full output.
+  let framedSize = 0;
+  for (let i = 0; i < input.length;) {
+    if (i + 9 > input.length) throw invalid();
+    const size = input.readUInt32LE(i);
+    const stored = input.readUInt32LE(i + 4);
+    const mode = input[i + 8]!;
+    if (!size || size > LZ_BLOCK_SIZE || framedSize + size > expectedSize || mode > 1 ||
+        i + 9 + stored > input.length || (mode === 0 && size !== stored) || (mode === 1 && stored < 3)) throw invalid();
+    framedSize += size;
+    i += 9 + stored;
+  }
+  if (framedSize !== expectedSize) throw invalid();
+  const output = Buffer.allocUnsafeSlow(expectedSize);
+  let target = 0;
+  for (let position = 0; position < input.length;) {
+    const size = input.readUInt32LE(position);
+    const stored = input.readUInt32LE(position + 4);
+    const mode = input[position + 8]!;
+    position += 9;
+    const block = input.subarray(position, position + stored);
+    position += stored;
+    if (!mode) { output.set(block, target); target += size; continue; }
+    const treeSize = block.readUInt16LE(0);
+    if (treeSize + 2 >= block.length) throw invalid();
+    const lengths = decodeRle(block.subarray(2, 2 + treeSize), SYMBOLS + DISTANCES);
+    const symbols = decodeTable(lengths.subarray(0, SYMBOLS));
+    const distances = decodeTable(lengths.subarray(SYMBOLS));
+    const reader = new BitReader(block.subarray(2 + treeSize));
+    const end = target + size;
+    while (target < end) {
+      const symbol = reader.symbol(symbols.table, symbols.maximum);
+      if (symbol < 256) { output[target++] = symbol; continue; }
+      const lengthClass = symbol - 256;
+      const length = 2 + (1 << lengthClass) + reader.read(lengthClass);
+      const distanceClass = reader.symbol(distances.table, distances.maximum);
+      const distance = (1 << distanceClass) + reader.read(distanceClass);
+      if (length > MAX_LENGTH || distance >= WINDOW || distance > target || target + length > end) throw invalid();
+      if (distance === 1) { output.fill(output[target - 1]!, target, target + length); target += length; continue; }
+      const start = target;
+      let copied = Math.min(distance, length);
+      output.copy(output, target, target - distance, target - distance + copied);
+      target += copied;
+      while (copied < length) {
+        const next = Math.min(copied, length - copied);
+        output.copy(output, target, start, start + next);
+        target += next; copied += next;
+      }
+    }
+    reader.finish();
+  }
+  return output;
+}
+/** Lossless columnar layout of simple, regularly delimited records.
+ * Cell lengths are stored separately from bytes in each column, allowing
+ * different-width fields and preserving all separators, whitespace and UTF-8 bytes.
+ * Unsupported or irregular layouts return undefined and use the original codecs.
+ */
+const MAX_ROWS = 250_000;
+const MAX_COLS = 32;
+const MAX_CELLS = 1_000_000;
+
+export function columnarEncode(input: Buffer): Buffer | undefined {
+  const json = input[0] === 91 && input[1] === 123; // [{ ... },{ ... }]
+  const jsonBoundary = Buffer.from('},{');
+  const firstEnd = json ? input.indexOf(jsonBoundary) : input.indexOf(10);
+  if (firstEnd < 0 || firstEnd > 4096) return;
+  let separator = 44;
+  if (!json) {
+    for (const candidate of [9, 59, 44]) {
+      if (input.subarray(0, firstEnd).includes(candidate)) { separator = candidate; break; }
+    }
+  }
+  let columns = 1;
+  for (let i = 0; i < firstEnd; i++) if (input[i] === separator) columns++;
+  if (columns < 2 || columns > MAX_COLS) return;
+  const cells: { start: number; end: number }[][] = Array.from({length: columns}, () => []);
+  let start = 0, rows = 0;
+  while (start < input.length) {
+    const boundary = json ? input.indexOf(jsonBoundary, start) : input.indexOf(10, start);
+    // Keep every original separator, including JSON's trailing comma between objects.
+    const fieldEnd = boundary < 0 ? input.length : boundary + (json ? 1 : 0);
+    const end = boundary < 0 ? input.length : boundary + (json ? 2 : 1);
+    let cellStart = start, col = 0;
+    for (let i = start; i < fieldEnd; i++) {
+      if (input[i] === separator) {
+        if (col >= columns - 1) return;
+        cells[col++]!.push({start: cellStart, end: i+1});
+        cellStart = i+1;
+      }
+    }
+    if (col !== columns - 1 || cellStart >= end) return;
+    cells[col]!.push({start: cellStart, end});
+    if (++rows > MAX_ROWS || rows * columns > MAX_CELLS) return;
+    start = end;
+  }
+  if (rows < 8) return;
+  const out = Buffer.allocUnsafe(2*input.length + 5);
+  out[0] = columns;
+  out.writeUInt32LE(rows, 1);
+  let p = 5;
+  for (const column of cells) {
+    for (const cell of column) {
+      let length = cell.end - cell.start;
+      while (length >= 128) {
+        out[p++] = (length & 127) | 128;
+        length >>>= 7;
+      }
+      out[p++] = length;
+    }
+    for (const cell of column) {
+      input.copy(out, p, cell.start, cell.end);
+      p += cell.end - cell.start;
+    }
+  }
+  return out.subarray(0,p);
+}
+
+export function columnarDecode(input: Buffer, originalSize: number): Buffer {
+  const columns = input[0]!;
+  if (input.length < 5 || columns < 2 || columns > MAX_COLS) throw new Error('Invalid column count');
+  const rows = input.readUInt32LE(1);
+  if (rows < 8 || rows > MAX_ROWS || rows * columns > originalSize || rows * columns > MAX_CELLS || input.length > 2 * originalSize + 5) throw new Error('Invalid rows');
+  const lengths = new Uint32Array(rows * columns);
+  const offsets = new Uint32Array(columns);
+  let p = 5, total = 0;
+  for (let col = 0; col < columns; col++) {
+    let count = 0;
+    for (let row = 0; row < rows; row++) {
+      let x = 0, shift = 0, b = 0;
+      do {
+        if (p >= input.length || shift > 21) throw new Error('Invalid cell length');
+        b = input[p++]!;
+        x += (b & 127) * 2 ** shift;
+        shift += 7;
+      } while (b & 128);
+      if (x < 1 || x > originalSize - total) throw new Error('Invalid cell size');
+      lengths[col * rows + row] = x;
+      count += x;
+      total += x;
+    }
+    offsets[col] = p;
+    p += count;
+    if (p > input.length) throw new Error('Truncated column');
+  }
+  if (p !== input.length || total !== originalSize) throw new Error('Invalid column payload size');
+  const output = Buffer.allocUnsafe(originalSize);
+  let dest = 0;
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < columns; col++) {
+      const length = lengths[col * rows + row]!;
+      const start = offsets[col]!;
+      input.copy(output, dest, start, start + length);
+      offsets[col] = start + length;
+      dest += length;
+    }
+  }
+  return output;
+}
+import { ArchiveError, checkOriginalSize } from './types.js';
+
+/** Literal: control 0..127 followed by control+1 bytes.
+ * Repeat: control 128..255 followed by one byte, repeated control-128+3 times.
+ * This is a custom PackBits-style format, not the TIFF PackBits wire format. */
+function scanRle(input: Uint8Array, output?: Buffer): number {
+  let source = 0;
+  let target = 0;
+  while (source < input.length) {
+    let run = 1;
+    while (run < 130 && source + run < input.length && input[source + run] === input[source]) run++;
+    if (run >= 3) {
+      if (output) { output[target] = 128 + run - 3; output[target + 1] = input[source]!; }
+      target += 2;
+      source += run;
+    } else {
+      const start = source;
+      // Stop before a run of at least three or at the literal block limit.
+      do {
+        source++;
+      } while (source < input.length && source - start < 128 &&
+        !(source + 2 < input.length && input[source] === input[source + 1] && input[source] === input[source + 2]));
+      if (output) { output[target] = source - start - 1; output.set(input.subarray(start, source), target + 1); }
+      target++;
+      target += source - start;
+    }
+  }
+  return target;
+}
+
+export function rleEncodedSize(input: Uint8Array): number {
+  checkOriginalSize(input.length);
+  return scanRle(input);
+}
+
+export function writeRle(input: Uint8Array, output: Buffer): void {
+  const written = scanRle(input, output);
+  if (written !== output.length) throw new Error('Incorrect RLE output allocation');
+}
+
+export function encodeRle(input: Uint8Array): Buffer {
+  const output = Buffer.allocUnsafeSlow(rleEncodedSize(input));
+  writeRle(input, output);
+  return output;
+}
+
+export function decodeRle(input: Uint8Array, expectedSize: number): Buffer {
+  checkOriginalSize(expectedSize);
+  // Validate the entire packet stream before allocating the output.
+  let size = 0;
+  for (let i = 0; i < input.length;) {
+    const control = input[i++]!;
+    const literal = control < 128;
+    const length = literal ? control + 1 : control - 128 + 3;
+    const consumed = literal ? length : 1;
+    if (i + consumed > input.length || size + length > expectedSize) {
+      throw new ArchiveError('INVALID_RLE', 'Повреждённые или усечённые блоки RLE.');
+    }
+    i += consumed;
+    size += length;
+  }
+  if (size !== expectedSize) throw new ArchiveError('SIZE_MISMATCH', 'Размер RLE не совпадает с заголовком.');
+  const output = Buffer.allocUnsafeSlow(expectedSize);
+  let target = 0;
+  for (let i = 0; i < input.length;) {
+    const control = input[i++]!;
+    if (control < 128) {
+      const length = control + 1;
+      output.set(input.subarray(i, i + length), target);
+      i += length;
+      target += length;
+    } else {
+      const length = control - 128 + 3;
+      output.fill(input[i++]!, target, target + length);
+      target += length;
+    }
+  }
+  return output;
+}
+export const MAX_ORIGINAL_SIZE = 100 * 1024 * 1024;
+// 2 MiB covers worst-case literal RLE overhead (ceil(n / 128)) and header.
+export const MAX_ARCHIVE_SIZE = 102 * 1024 * 1024;
+export const CODECS = ['STORE', 'RLE', 'DEFLATE', 'LZ', 'BROTLI', 'CM', 'BROTLI_FILTER'] as const;
+export type Codec = (typeof CODECS)[number];
+export type Method = 'auto' | 'rle' | 'deflate' | 'lz' | 'brotli' | 'cm';
+
+export class ArchiveError extends Error {
+  constructor(public readonly code: string, message: string, public readonly statusCode = 400) {
+    super(message);
+    this.name = 'ArchiveError';
+  }
+}
+
+export function checkOriginalSize(size: number): void {
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_ORIGINAL_SIZE) {
+    throw new ArchiveError('FILE_TOO_LARGE', 'Исходный файл превышает лимит 100 MiB.', 413);
+  }
+}

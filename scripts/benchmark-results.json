@@ -1,0 +1,205 @@
+{
+  "node": "v22.24.0",
+  "rows": [
+    {
+      "filename": "document.doc",
+      "original": 66048,
+      "oldSize": 2811,
+      "newSize": 2811,
+      "oldMs": 483.51,
+      "newMs": 494.74,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    },
+    {
+      "filename": "source.ts",
+      "original": 50023,
+      "oldSize": 10943,
+      "newSize": 10943,
+      "oldMs": 223.44,
+      "newMs": 214.11,
+      "oldCodec": "CM",
+      "newCodec": "CM"
+    },
+    {
+      "filename": "text.txt",
+      "original": 482500,
+      "oldSize": 166,
+      "newSize": 166,
+      "oldMs": 92.75,
+      "newMs": 86.8,
+      "oldCodec": "BROTLI",
+      "newCodec": "BROTLI"
+    },
+    {
+      "filename": "records.json",
+      "original": 339405,
+      "oldSize": 8352,
+      "newSize": 8352,
+      "oldMs": 1660.45,
+      "newMs": 292.31,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    },
+    {
+      "filename": "measurements.csv",
+      "original": 386540,
+      "oldSize": 4965,
+      "newSize": 4965,
+      "oldMs": 1481.22,
+      "newMs": 364.79,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    },
+    {
+      "filename": "numbers.bin",
+      "original": 524288,
+      "oldSize": 26051,
+      "newSize": 26051,
+      "oldMs": 1829.6,
+      "newMs": 311.05,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    },
+    {
+      "filename": "random.bin",
+      "original": 524288,
+      "oldSize": 524342,
+      "newSize": 524342,
+      "oldMs": 158.4,
+      "newMs": 133.8,
+      "oldCodec": "STORE",
+      "newCodec": "STORE"
+    },
+    {
+      "filename": "compressed.gz",
+      "original": 44758,
+      "oldSize": 43714,
+      "newSize": 43714,
+      "oldMs": 307.89,
+      "newMs": 329.45,
+      "oldCodec": "BROTLI",
+      "newCodec": "BROTLI"
+    },
+    {
+      "filename": "mixed.bin",
+      "original": 350023,
+      "oldSize": 116496,
+      "newSize": 113881,
+      "oldMs": 3190.7,
+      "newMs": 776.9,
+      "oldCodec": "SEGMENTED",
+      "newCodec": "SEGMENTED"
+    },
+    {
+      "filename": "sensor-delta1.bin",
+      "original": 524288,
+      "oldSize": 109442,
+      "newSize": 87515,
+      "oldMs": 7989.73,
+      "newMs": 314.74,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    },
+    {
+      "filename": "sensor-delta2.bin",
+      "original": 524288,
+      "oldSize": 129800,
+      "newSize": 87521,
+      "oldMs": 1217.72,
+      "newMs": 142.32,
+      "oldCodec": "BROTLI_FILTER",
+      "newCodec": "BROTLI_FILTER"
+    }
+  ],
+  "localHttp": [
+    {
+      "file": "document.doc",
+      "original": 66048,
+      "archive": 2807,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 1626.27,
+      "restoreMs": 269
+    },
+    {
+      "file": "source.ts",
+      "original": 50023,
+      "archive": 10942,
+      "codec": "CM",
+      "compressMs": 927.75,
+      "restoreMs": 863.51
+    },
+    {
+      "file": "text.txt",
+      "original": 482500,
+      "archive": 166,
+      "codec": "BROTLI",
+      "compressMs": 541.41,
+      "restoreMs": 124.04
+    },
+    {
+      "file": "records.json",
+      "original": 339405,
+      "archive": 8348,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 577.3,
+      "restoreMs": 344.3
+    },
+    {
+      "file": "measurements.csv",
+      "original": 386540,
+      "archive": 4957,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 821.22,
+      "restoreMs": 206.27
+    },
+    {
+      "file": "numbers.bin",
+      "original": 524288,
+      "archive": 26048,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 470.69,
+      "restoreMs": 232.97
+    },
+    {
+      "file": "random.bin",
+      "original": 524288,
+      "archive": 524340,
+      "codec": "STORE",
+      "compressMs": 226.69,
+      "restoreMs": 107.23
+    },
+    {
+      "file": "compressed.gz",
+      "original": 44758,
+      "archive": 43709,
+      "codec": "BROTLI",
+      "compressMs": 535.71,
+      "restoreMs": 130.6
+    },
+    {
+      "file": "mixed.bin",
+      "original": 350023,
+      "archive": 113880,
+      "codec": "SEGMENTED",
+      "compressMs": 1107.24,
+      "restoreMs": 556.86
+    },
+    {
+      "file": "sensor-delta1.bin",
+      "original": 524288,
+      "archive": 87506,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 692.02,
+      "restoreMs": 160.3
+    },
+    {
+      "file": "sensor-delta2.bin",
+      "original": 524288,
+      "archive": 87512,
+      "codec": "BROTLI_FILTER",
+      "compressMs": 312.68,
+      "restoreMs": 143.68
+    }
+  ]
+}

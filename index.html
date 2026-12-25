@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101822" />
+    <meta name="description" content="Быстрое сжатие и восстановление файлов без потерь." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23172a3d'/%3E%3Cpath d='M8 9h16v5H8zm2 5v10h12V14m-9 4h6' fill='none' stroke='%2365b5ff' stroke-width='2'/%3E%3C/svg%3E" />
+    <title>ARXIV Turbo</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="ARXIV Turbo — главная" id="brand">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v5H4zM6 10v10h12V10m-9 4h6"/></svg></span>
+        <span class="brand-name">ARXIV <small>Turbo</small></span>
+      </a>
+      <div class="preferences">
+        <div class="switch" id="language-controls" role="group" aria-label="Язык">
+          <button type="button" lang="ru" id="language-ru" aria-pressed="true" aria-label="Русский">RU</button>
+          <button type="button" lang="en" id="language-en" aria-pressed="false" aria-label="English">EN</button>
+        </div>
+        <div class="switch theme-switch" id="theme-controls" role="group" aria-label="Тема">
+          <button type="button" id="theme-light" aria-pressed="false" aria-label="Светлая тема" title="Светлая тема"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/></svg></button>
+          <button type="button" id="theme-dark" aria-pressed="true" aria-label="Тёмная тема" title="Тёмная тема"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 15.4A9 9 0 0 1 8.6 3.5a9 9 0 1 0 11.9 11.9z"/></svg></button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <div class="hero">
+        <h1 data-i18n="heading">Сжатие файлов</h1>
+        <p data-i18n="subtitle">Быстрое сжатие и восстановление без потери данных.</p>
+      </div>
+      <div class="workspace">
+        <section class="workbench panel" id="workbench" aria-label="Архиватор">
+          <div class="tabs" id="operation-tabs" role="tablist" aria-label="Операция">
+            <button id="compress-tab" type="button" role="tab" aria-selected="true" aria-controls="operation-panel" tabindex="0"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v6h6m8 12v-6h-6M5 9l5-5m9 11-5 5"/></svg><span data-i18n="compress">Сжать</span></button>
+            <button id="decompress-tab" type="button" role="tab" aria-selected="false" aria-controls="operation-panel" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v6m10 10h6v-6M4 4l6 6m10 10-6-6"/></svg><span data-i18n="decompress">Распаковать</span></button>
+          </div>
+          <div id="operation-panel" role="tabpanel" aria-labelledby="compress-tab">
+            <form id="archive-form">
+              <fieldset id="controls">
+                <legend class="sr-only" data-i18n="legend">Выбор файла и метода</legend>
+                <div id="dropzone" class="dropzone">
+                  <div class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 3h7l5 5v13H6zM13 3v6h5m-6 8v-6m-3 3 3-3 3 3"/></svg></div>
+                  <h2 id="drop-title">Перетащите файл сюда</h2>
+                  <p id="drop-description">или выберите его на устройстве</p>
+                  <input id="file-input" type="file" hidden />
+                  <div class="file-actions"><button id="choose-file" class="button secondary" type="button">Выбрать файл</button><button id="remove-file" class="text-button" type="button" data-i18n="remove" hidden>Убрать</button></div>
+                  <span id="drop-limit" class="drop-limit">Максимальный размер — 100 MiB</span>
+                </div>
+                <div id="method-section" class="method-section">
+                  <label for="method-input" data-i18n="method">Метод сжатия</label>
+                  <div class="select-wrap">
+                    <select id="method-input" name="method" aria-describedby="method-note">
+                      <option value="auto" data-i18n="auto">Автоматически (Turbo)</option>
+                      <option value="lz">LZ / Huffman</option>
+                      <option value="deflate">DEFLATE</option>
+                      <option value="rans" data-i18n="rans">rANS — первые разности</option>
+                      <option value="rans2" data-i18n="rans2">rANS — вторые разности</option>
+                      <option value="segmented" data-i18n="segmented">Сегментное сжатие</option>
+                    </select>
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+                  </div>
+                  <p id="method-note" class="method-note">Выбираем наиболее подходящий алгоритм автоматически.</p>
+                </div>
+                <p id="decompress-note" class="method-note unpack-note" data-i18n="unpack" hidden>Алгоритм определяется автоматически. Целостность проверяется по SHA-256.</p>
+                <div id="error" class="error" role="alert" hidden></div>
+                <div class="action-row"><span id="request-status" role="status" aria-live="polite"></span><button id="submit" class="button primary" type="submit" disabled><span id="submit-label">Сжать файл</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></button></div>
+              </fieldset>
+            </form>
+          </div>
+        </section>
+        <section id="result" class="result panel" aria-labelledby="result-title">
+          <div class="result-heading"><h2 id="result-title" tabindex="-1">Результат</h2><button id="close-result" class="close-button" type="button" aria-label="Закрыть результат" hidden>×</button></div>
+          <p id="result-name" class="result-name">Появится после обработки файла.</p>
+          <dl id="result-stats" class="result-stats">
+            <div><dt>Исходный размер</dt><dd>—</dd></div><div><dt>Размер архива</dt><dd>—</dd></div><div><dt>Коэффициент</dt><dd>—</dd></div><div><dt>Время запроса</dt><dd>—</dd></div>
+          </dl>
+          <p id="result-detail" class="result-detail" hidden></p>
+          <div class="integrity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 20 6v6c0 5-5 8-8 9-3-1-8-4-8-9V6zM8 12l3 3 5-6"/></svg><span id="integrity-text">Проверка целостности при распаковке.</span></div>
+          <a id="download" class="button primary" download hidden><span id="download-label">Скачать архив</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v14m-6-6 6 6 6-6M5 21h14"/></svg></a>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="/client/main.ts"></script>
+  </body>
+</html>
